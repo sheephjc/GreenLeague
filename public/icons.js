@@ -1,4 +1,5 @@
 const shapes = {
+  edit: '<path d="m14 5 5 5M4 20l5-1L21 7l-4-4L5 15z"/>',
   grid: '<rect x="3" y="3" width="7" height="7" rx="1.4"/><rect x="14" y="3" width="7" height="7" rx="1.4"/><rect x="3" y="14" width="7" height="7" rx="1.4"/><rect x="14" y="14" width="7" height="7" rx="1.4"/>',
   tile: '<rect x="7" y="3" width="13" height="17" rx="2"/><path d="m4 7-1 13a2 2 0 0 0 2 2h10m-2-15v9m-3-6 3 2 3-3"/>',
   people:

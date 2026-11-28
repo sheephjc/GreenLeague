@@ -1,9 +1,13 @@
 """GreenLeague — shared, self-hosted riichi scorebook."""
 import argparse
+import base64
+import binascii
 import json
 import mimetypes
 import os
 import sqlite3
+import struct
+import zlib
 import unicodedata
 import uuid
 from contextlib import closing
@@ -42,6 +46,7 @@ CONFLICTS = {name: [other for other in YAKU if other != name
 SCHEMA = """
 PRAGMA journal_mode=WAL;
 CREATE TABLE IF NOT EXISTS player(id INTEGER PRIMARY KEY, name TEXT NOT NULL, key TEXT UNIQUE NOT NULL);
+CREATE TABLE IF NOT EXISTS avatar(player INTEGER PRIMARY KEY REFERENCES player(id), version TEXT UNIQUE NOT NULL, png BLOB NOT NULL);
 CREATE TABLE IF NOT EXISTS game(id INTEGER PRIMARY KEY, mode TEXT NOT NULL, size INTEGER NOT NULL, time TEXT NOT NULL, token TEXT UNIQUE NOT NULL);
 CREATE TABLE IF NOT EXISTS result(game INTEGER REFERENCES game(id), player INTEGER REFERENCES player(id), seat INTEGER NOT NULL,
  score INTEGER NOT NULL, place INTEGER NOT NULL, pt10 INTEGER NOT NULL, PRIMARY KEY(game,player), UNIQUE(game,seat));
@@ -65,14 +70,54 @@ def namekey(name):
     return unicodedata.normalize("NFKC", name).strip().casefold()
 
 
-def add_player(con, name):
+def save_player_name(con, name, player=None):
     check(isinstance(name, str), "请输入雀士名。")
     name = name.strip()
     check(0 < len(name) <= 24 and not any(unicodedata.category(c).startswith("C") for c in name), "雀士名须为 1 至 24 个可见字符。")
     try:
+        if player is not None:
+            con.execute("UPDATE player SET name=?, key=? WHERE id=?", (name, namekey(name), player))
+            return player
         return con.execute("INSERT INTO player(name,key) VALUES(?,?)", (name, namekey(name))).lastrowid
     except sqlite3.IntegrityError:
         raise ValueError("这个名字已被使用，请换一个。") from None
+
+
+def avatar_png(encoded):
+    # Only accept a fixed-size RGB thumbnail. Original files and metadata stay on the device.
+    side = 120
+    check(isinstance(encoded, str) and len(encoded) == side * side * 4, "头像格式无效，请重新选择图片。")
+    try:
+        pixels = base64.b64decode(encoded, validate=True)
+    except (binascii.Error, ValueError):
+        raise ValueError("头像格式无效，请重新选择图片。") from None
+    stride = side * 3
+    check(len(pixels) == stride * side, "头像尺寸无效。")
+
+    def chunk(kind, content):
+        return struct.pack(">I", len(content)) + kind + content + struct.pack(">I", zlib.crc32(kind + content))
+
+    header = struct.pack(">IIBBBBB", side, side, 8, 2, 0, 0, 0)
+    scanlines = b"".join(b"\0" + pixels[i:i + stride] for i in range(0, len(pixels), stride))
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + chunk(b"IDAT", zlib.compress(scanlines)) + chunk(b"IEND", b"")
+
+
+def update_profile(con, body):
+    player = body.get("id")
+    check(type(player) is int and 0 < player < 2**63 and con.execute(
+        "SELECT 1 FROM player WHERE id=?", (player,)).fetchone(), "雀士不存在。")
+    check("name" in body or "avatar" in body, "没有要保存的修改。")
+    if "name" in body:
+        save_player_name(con, body["name"], player)
+    if "avatar" in body:
+        if body["avatar"] is None:
+            con.execute("DELETE FROM avatar WHERE player=?", (player,))
+        else:
+            png = avatar_png(body["avatar"])
+            con.execute("""INSERT INTO avatar(player,version,png) VALUES(?,?,?)
+                ON CONFLICT(player) DO UPDATE SET version=excluded.version,png=excluded.png""",
+                (player, uuid.uuid4().hex, png))
+    return player
 
 
 def token_of(body):
@@ -126,7 +171,8 @@ def add_game(con, b):
 
 
 def snapshot(con):
-    players = [dict(p) for p in con.execute("SELECT id,name FROM player ORDER BY id")]
+    players = [dict(p) for p in con.execute("""SELECT p.id,p.name,a.version AS avatar
+        FROM player p LEFT JOIN avatar a ON a.player=p.id ORDER BY p.id""")]
     games = {g["id"]: {**dict(g), "results": []} for g in con.execute("SELECT id,mode,size,time FROM game ORDER BY id DESC")}
     for r in con.execute("SELECT * FROM result ORDER BY game,place"):
         games[r["game"]]["results"].append({k: r[k] for k in ("player", "seat", "score", "place", "pt10")})
@@ -156,15 +202,27 @@ class Handler(SimpleHTTPRequestHandler):
 
     def api(self, write):
         parts = urlsplit(self.path).path.strip("/").split("/")
-        demo = len(parts) == 3 and parts[1] == "demo"
-        if len(parts) != (3 if demo else 2) or parts[0] != "api":
+        demo = parts[1:2] == ["demo"]
+        route = parts[2:] if demo else parts[1:]
+        if parts[0] != "api" or not route:
             return self.reply(404, {"error": "接口不存在。"})
         try:
             with closing(connect(demo)) as con, con:
-                if not write and parts[-1] == "state":
+                if not write and len(route) == 2 and route[0] == "avatar":
+                    row = con.execute("SELECT png FROM avatar WHERE version=?", (route[1],)).fetchone()
+                    if not row:
+                        return self.reply(404, {"error": "头像不存在。"})
+                    self.send_response(200)
+                    self.send_header("Content-Type", "image/png")
+                    self.send_header("Content-Length", str(len(row["png"])))
+                    self.send_header("Cache-Control", "public, max-age=31536000, immutable")
+                    self.end_headers()
+                    self.wfile.write(row["png"])
+                    return
+                if not write and route == ["state"]:
                     con.execute("BEGIN")
                     return self.reply(200, snapshot(con))
-                if not write or parts[-1] not in ("players", "games", "awards"):
+                if not write or len(route) != 1 or route[0] not in ("players", "profile", "games", "awards"):
                     return self.reply(404, {"error": "接口不存在。"})
                 check(self.headers.get("Content-Type", "").split(";")[0] == "application/json", "仅接受 JSON 请求。")
                 length = int(self.headers.get("Content-Length", 0))
@@ -173,7 +231,9 @@ class Handler(SimpleHTTPRequestHandler):
                 check(isinstance(b, dict), "提交格式无效。")
                 con.execute("BEGIN IMMEDIATE")
                 if parts[-1] == "players":
-                    key = add_player(con, b.get("name"))
+                    key = save_player_name(con, b.get("name"))
+                elif route[0] == "profile":
+                    key = update_profile(con, b)
                 elif parts[-1] == "games":
                     key = add_game(con, b)
                 else:

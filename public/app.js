@@ -57,12 +57,12 @@ const dataId = (id) => String(id).padStart(4, "0");
 const name = (id) => esc(players.get(id)?.name || "");
 const suit = (m) => (m === "cup" ? "gold" : "green");
 const tag = (m) => '<span class="tag ' + suit(m) + '">' + modeName(m) + "</span>";
-const ava = (p) =>
-  '<span class="avatar a' +
-  (p.id % 6) +
-  '" aria-hidden="true">' +
-  esc(Array.from(p.name)[0]) +
-  "</span>";
+function ava(p) {
+  const content = p.avatar
+    ? `<img src="${api}avatar/${encodeURIComponent(p.avatar)}" alt="">`
+    : esc(Array.from(p.name)[0] || "");
+  return `<span class="avatar a${p.id % 6}" aria-hidden="true">${content}</span>`;
+}
 const norm = (s) => s.normalize("NFKC").trim().toLocaleLowerCase();
 function matches(n, q) {
   let pos = 0;
@@ -676,7 +676,7 @@ function profile(id) {
   return `<div class="profilepage">
     <div class="profiletools">${link("players", "雀士档案")}<div class="toolbar">${modeControls()}</div></div>
     <div class="profileoverview">
-      <div class="profilehead">${ava(s)}<div><h1>${esc(s.name)}</h1><p>${rankLine}</p></div></div>
+      <div class="profilehead">${ava(s)}<div class="profiletitle"><h1>${esc(s.name)}</h1><p>${rankLine}</p></div>${btn("editprofile","编辑档案","edit","btn editprofile")}</div>
       <div class="radarpanel">${radar(id)}</div>
       <div class="profilemetrics">${metrics}</div>
     </div>
@@ -735,6 +735,92 @@ function rules() {
       "</tbody></table></div><h3>鬼神杯</h3><p>默认三麻，支持四麻。杯赛单独累计 PT 和成绩统计，不影响段位场的境界。</p><h3>六维相对表现</h3><p>合并每位雀士的全部对局，比较全站其他所有雀士。每项取胜过他人的比例，同值计半。未参赛者总 PT 为 0，其余五项并列在有成绩者之后。均顺越低越好，避末率指避开三麻第三位或四麻第四位的比例。</p></div>",
   );
 }
+async function prepareAvatar(file) {
+  const url = URL.createObjectURL(file);
+  try {
+    const image = new Image();
+    image.src = url;
+    await image.decode();
+    const side = 120;
+    const canvas = document.createElement("canvas");
+    canvas.width = canvas.height = side;
+    const ctx = canvas.getContext("2d");
+    ctx.fillStyle = "#f7f7f2";
+    ctx.fillRect(0, 0, side, side);
+    const crop = Math.min(image.naturalWidth, image.naturalHeight);
+    ctx.drawImage(image, (image.naturalWidth - crop) / 2, (image.naturalHeight - crop) / 2,
+      crop, crop, 0, 0, side, side);
+    const rgba = ctx.getImageData(0, 0, side, side).data;
+    const rgb = new Uint8Array(side * side * 3);
+    for (let i = 0, j = 0; i < rgba.length; i += 4) {
+      rgb[j++] = rgba[i];
+      rgb[j++] = rgba[i + 1];
+      rgb[j++] = rgba[i + 2];
+    }
+    return { payload: btoa(String.fromCharCode(...rgb)), preview: canvas.toDataURL("image/png") };
+  } finally {
+    URL.revokeObjectURL(url);
+  }
+}
+
+function editProfile() {
+  const p = players.get(Number(route()[1]));
+  if (!p) return;
+  dialog("编辑档案", `<form id="editprofile">
+    <div class="editavatar"><div class="avatarpreview">${ava(p)}</div>
+      <label class="btn filebtn">更换头像<input class="sr" type="file" accept="image/jpeg,image/png,image/webp,image/gif" aria-label="更换头像"></label>
+      <button type="button" class="textlink resetavatar">恢复默认头像</button></div>
+    <label class="field">雀士名<input name="name" value="${esc(p.name)}" required maxlength="48" autocomplete="off"></label>
+    <div class="dialogactions">${btn("close","取消")}<button class="btn primary" type="submit">保存</button></div></form>`);
+  const form = $("#editprofile"), field = form.elements.namedItem("name");
+  const preview = form.querySelector(".avatarpreview"), file = form.querySelector("input[type=file]");
+  const reset = form.querySelector(".resetavatar"), save = form.querySelector("[type=submit]");
+  const error = modal.querySelector(".formerror");
+  let avatar, previewUrl, revision = 0, loading = false;
+  function update() {
+    const changedName = field.value.trim() !== p.name;
+    preview.innerHTML = ava({...p, name: field.value.trim(), avatar: avatar === undefined ? p.avatar : null});
+    if (previewUrl) {
+      const img = new Image(); img.src = previewUrl; img.alt = "";
+      preview.firstElementChild.replaceChildren(img);
+    }
+    reset.hidden = !(previewUrl || (avatar === undefined && p.avatar));
+    save.disabled = loading || !field.value.trim() || (!changedName && avatar === undefined);
+  }
+  field.addEventListener("input", update);
+  file.addEventListener("change", async () => {
+    const selected = file.files[0];
+    if (!selected) return;
+    const current = ++revision;
+    file.value = "";
+    loading = true; error.textContent = ""; update();
+    try {
+      const result = await prepareAvatar(selected);
+      if (current === revision) { avatar = result.payload; previewUrl = result.preview; }
+    } catch {
+      if (current === revision) error.textContent = "无法读取这张图片，请选择 JPG、PNG、WebP 或 GIF 图片。";
+    } finally {
+      if (current === revision) { loading = false; update(); }
+    }
+  });
+  reset.addEventListener("click", () => {
+    revision++; loading = false; avatar = p.avatar ? null : undefined;
+    previewUrl = null; error.textContent = ""; update();
+  });
+  form.addEventListener("submit", e => {
+    e.preventDefault();
+    if (save.disabled) return;
+    const body = {id: p.id};
+    if (field.value.trim() !== p.name) body.name = field.value;
+    if (avatar !== undefined) body.avatar = avatar;
+    persist(async () => {
+      await post("profile", body);
+      modal.close(); render(); toast("档案已更新");
+    });
+  });
+  update();
+}
+
 function newPlayer(back = false) {
   dialog(
     "新建雀士",
@@ -1050,6 +1136,7 @@ document.addEventListener("click", async (e) => {
   if (d.do) {
     const acts = {
       rules,
+      editprofile: editProfile,
       new: () => newPlayer(),
       start,
       close: () => modal.close(),
