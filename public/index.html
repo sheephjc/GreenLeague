@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="theme-color" content="#153f32" />
+    <meta name="description" content="GreenLeague 日麻联赛计分与雀士档案" />
+    <title>GreenLeague · 联赛总览</title>
+    <link rel="icon" href="/art/mark.svg" type="image/svg+xml" />
+    <link rel="stylesheet" href="/style.css" />
+  </head>
+  <body>
+    <header>
+      <div class="navwrap">
+        <a class="brand" href="#home" aria-label="GreenLeague 首页"
+          ><img src="/art/mark.svg" alt="" /><span>G.League</span></a
+        >
+        <nav aria-label="主导航"></nav>
+        <button class="rulebtn" data-do="rules"></button>
+      </div>
+    </header>
+    <main id="app" tabindex="-1"><p class="loading">正在读取联赛记录…</p></main>
+    <dialog id="modal" aria-labelledby="dialog-title"></dialog>
+    <div id="notice" role="status"></div>
+    <script type="module" src="/app.js"></script>
+  </body>
+</html>
